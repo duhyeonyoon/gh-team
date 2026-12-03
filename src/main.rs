@@ -351,6 +351,85 @@ fn link(text: &str, url: &str) -> String {
 /// macOS 클립보드에 서식 있는 텍스트(HTML)와 일반 텍스트를 함께 복사.
 /// 슬랙 등 리치 텍스트 입력란에는 하이퍼링크가 유지되고,
 /// 일반 텍스트만 받는 곳에는 plain 버전이 붙여넣어진다.
+/// 슬랙 공유용 텍스트(HTML + 일반 텍스트)를 함께 만든다.
+#[derive(Default)]
+struct ShareText {
+    html: String,
+    plain: String,
+    in_section: bool,
+}
+
+impl ShareText {
+    /// 굵은 제목으로 새 묶음 시작
+    fn section(&mut self, title: &str) {
+        self.close_section();
+        self.html
+            .push_str(&format!("<b>{}</b><br>\n<ul>\n", html_escape(title)));
+        self.plain.push_str(&format!("{title}\n"));
+        self.in_section = true;
+    }
+
+    /// 링크 걸린 PR 항목 (제목 — 상태)
+    fn item(&mut self, title: &str, url: &str, label: &str) {
+        self.html.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> — {}</li>\n",
+            url,
+            html_escape(title),
+            html_escape(label)
+        ));
+        self.plain
+            .push_str(&format!("• {title} — {label} — {url}\n"));
+    }
+
+    /// 링크 없는 안내 항목 (예: 열린 PR 없음)
+    fn note(&mut self, text: &str) {
+        self.html
+            .push_str(&format!("<li>{}</li>\n", html_escape(text)));
+        self.plain.push_str(&format!("• {text}\n"));
+    }
+
+    fn close_section(&mut self) {
+        if self.in_section {
+            self.html.push_str("</ul>\n");
+            self.plain.push('\n');
+            self.in_section = false;
+        }
+    }
+
+    /// 클립보드에 복사하고 안내 메시지 출력
+    fn copy(&mut self) -> Result<()> {
+        self.close_section();
+        copy_rich_text_to_clipboard(
+            &format!("<meta charset=\"utf-8\">\n{}", self.html),
+            self.plain.trim_end(),
+        )?;
+        println!(
+            "{}",
+            style("복사되었습니다. 슬랙에 붙여넣으면 제목이 링크로 유지됩니다.").green()
+        );
+        Ok(())
+    }
+}
+
+/// 조회 화면 공통 루프: 새로고침 / 슬랙 공유용 복사 / 나가기
+fn status_loop(view: fn() -> Result<ShareText>) -> Result<()> {
+    loop {
+        let mut share = view()?;
+        println!();
+        println!(
+            "{}",
+            style(format!("{}에 조회 됨", chrono::Local::now().format("%H:%M"))).dim()
+        );
+        loop {
+            match numbered_select("", &["새로고침", "슬랙 공유용 텍스트 복사", "나가기"])? {
+                0 => break,
+                1 => share.copy()?,
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
 fn copy_rich_text_to_clipboard(html: &str, plain: &str) -> Result<()> {
     use std::io::Write;
     // «data HTML» 방식은 «class HTML» 형식으로 들어가 슬랙(Electron)이 읽지 못하므로
@@ -386,13 +465,26 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// 리뷰 상태를 색 없는 문자열로 변환 (슬랙 공유 등)
+fn review_state_label(state: &github::ReviewState) -> String {
+    use github::ReviewState::*;
+    match state {
+        Draft => "초안(Draft)".to_string(),
+        ChangesRequested => "변경 요청됨".to_string(),
+        InReview { approved: 0 } => "리뷰중".to_string(),
+        InReview { approved } => format!("{approved} 승인"),
+        Waiting => "리뷰 대기".to_string(),
+    }
+}
+
 /// 리뷰 상태를 색이 입혀진 문자열로 변환
 fn format_review_state(state: &github::ReviewState) -> String {
     use github::ReviewState::*;
+    let label = review_state_label(state);
     match state {
-        Draft => style("초안(Draft)").yellow().to_string(),
-        ChangesRequested => style("변경 요청됨").red().to_string(),
-        InReview { approved: 0 } => style("리뷰중").color256(117).to_string(), // 하늘색
+        Draft => style(label).yellow().to_string(),
+        ChangesRequested => style(label).red().to_string(),
+        InReview { approved: 0 } => style(label).color256(117).to_string(), // 하늘색
         InReview { approved } => {
             // 승인 수가 많을수록 진한 초록색
             let color = match approved {
@@ -400,9 +492,9 @@ fn format_review_state(state: &github::ReviewState) -> String {
                 2 => 77,  // 중간 초록
                 _ => 46,  // 완전 초록
             };
-            style(format!("{approved} 승인")).color256(color).to_string()
+            style(label).color256(color).to_string()
         }
-        Waiting => style("리뷰 대기").dim().to_string(),
+        Waiting => style(label).dim().to_string(),
     }
 }
 
@@ -421,21 +513,10 @@ fn repo_query(repos: &[String]) -> String {
 
 /// 메뉴 2: 구성원별 오픈 PR + 리뷰 상태
 fn work_status() -> Result<()> {
-    loop {
-        work_status_view()?;
-        println!();
-        println!(
-            "{}",
-            style(format!("{}에 조회 됨", chrono::Local::now().format("%H:%M"))).dim()
-        );
-        if numbered_select("", &["새로고침", "나가기"])? == 1 {
-            break;
-        }
-    }
-    Ok(())
+    status_loop(work_status_view)
 }
 
-fn work_status_view() -> Result<()> {
+fn work_status_view() -> Result<ShareText> {
     let cfg = config::load()?;
     let group = cfg.current();
     ensure_ready(group)?;
@@ -478,13 +559,21 @@ fn work_status_view() -> Result<()> {
     });
     sp.finish_and_clear();
 
+    let mut share = ShareText::default();
     for (member, result) in group.members.iter().zip(results) {
         println!("\n{}", style(member).cyan().bold());
+        share.section(member);
         let prs = result?;
         if prs.is_empty() {
             println!("  열린 PR 없음");
+            share.note("열린 PR 없음");
         } else {
             for (pr, state) in &prs {
+                share.item(
+                    &format!("[{}] {}", repo_name(&pr.repo), pr.title),
+                    &pr.html_url,
+                    &review_state_label(state),
+                );
                 println!(
                     "   • {} — {}",
                     link(
@@ -496,10 +585,10 @@ fn work_status_view() -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(share)
 }
 
-/// 메뉴 4: 레포별 열린 PR 목록 — 등록된 구성원이 만든 PR만 (리뷰 상태 없이)
+/// 메뉴 4: 레포별 열린 PR 목록 — 등록된 구성원이 만든 PR만 (리뷰 상태 포함)
 fn repo_status() -> Result<()> {
     let cfg = config::load()?;
     let group = cfg.current();
@@ -508,7 +597,7 @@ fn repo_status() -> Result<()> {
 
     // 레포별 검색을 병렬로 실행한 뒤 한 번에 출력
     let sp = spinner("항목을 불러오고 있습니다...");
-    let results: Vec<Result<Vec<github::Pr>>> = std::thread::scope(|s| {
+    let results: Vec<Result<Vec<(github::Pr, github::ReviewState)>>> = std::thread::scope(|s| {
         let handles: Vec<_> = group
             .repos
             .iter()
@@ -516,17 +605,25 @@ fn repo_status() -> Result<()> {
                 let client = &client;
                 let members = &group.members;
                 s.spawn(move || {
-                    let (_, prs) = client.search_prs(
-                        &format!("type:pr state:open repo:{repo}"),
-                        None,
-                        30,
-                    )?;
-                    Ok(prs
+                    // 열린 PR 전체를 받아온 뒤 작업 그룹 구성원 것만 남긴다
+                    let prs: Vec<github::Pr> = client
+                        .list_open_prs(repo)?
                         .into_iter()
                         .filter(|pr| {
                             members.iter().any(|m| m.eq_ignore_ascii_case(&pr.author))
                         })
-                        .collect())
+                        .collect();
+                    // PR별 리뷰 상태도 병렬로 조회
+                    let states = std::thread::scope(|s2| {
+                        let hs: Vec<_> = prs
+                            .iter()
+                            .map(|pr| s2.spawn(move || client.review_state(pr)))
+                            .collect();
+                        hs.into_iter()
+                            .map(|h| h.join().expect("리뷰 상태 조회 스레드 패닉"))
+                            .collect::<Result<Vec<_>>>()
+                    })?;
+                    Ok(prs.into_iter().zip(states).collect())
                 })
             })
             .collect();
@@ -537,27 +634,19 @@ fn repo_status() -> Result<()> {
     });
     sp.finish_and_clear();
 
-    let mut share_html = String::new();
-    let mut share_plain = String::new();
+    let mut share = ShareText::default();
     for (repo, result) in group.repos.iter().zip(results) {
         let team_prs = result?;
         println!("\n{}", style(repo_name(repo)).cyan().bold());
-        share_html.push_str(&format!(
-            "<b>{}</b><br>\n<ul>\n",
-            html_escape(repo_name(repo))
-        ));
-        share_plain.push_str(&format!("{}\n", repo_name(repo)));
-        for pr in &team_prs {
-            println!("   • {}", link(&pr.title, &pr.html_url));
-            share_html.push_str(&format!(
-                "<li><a href=\"{}\">{}</a></li>\n",
-                pr.html_url,
-                html_escape(&pr.title)
-            ));
-            share_plain.push_str(&format!("• {} — {}\n", pr.title, pr.html_url));
+        share.section(repo_name(repo));
+        for (pr, state) in &team_prs {
+            println!(
+                "   • {} — {}",
+                link(&pr.title, &pr.html_url),
+                format_review_state(state)
+            );
+            share.item(&pr.title, &pr.html_url, &review_state_label(state));
         }
-        share_html.push_str("</ul>\n");
-        share_plain.push('\n');
     }
 
     println!();
@@ -566,35 +655,17 @@ fn repo_status() -> Result<()> {
         &["아니오", "네"],
     )? == 1;
     if ok {
-        copy_rich_text_to_clipboard(
-            &format!("<meta charset=\"utf-8\">\n{share_html}"),
-            share_plain.trim_end(),
-        )?;
-        println!(
-            "{}",
-            style("복사되었습니다. 슬랙에 붙여넣으면 제목이 링크로 유지됩니다.").green()
-        );
+        share.copy()?;
     }
     Ok(())
 }
 
 /// 메뉴 3: 구성원별 리뷰 요청받은 PR 개수
 fn review_status() -> Result<()> {
-    loop {
-        review_status_view()?;
-        println!();
-        println!(
-            "{}",
-            style(format!("{}에 조회 됨", chrono::Local::now().format("%H:%M"))).dim()
-        );
-        if numbered_select("", &["새로고침", "나가기"])? == 1 {
-            break;
-        }
-    }
-    Ok(())
+    status_loop(review_status_view)
 }
 
-fn review_status_view() -> Result<()> {
+fn review_status_view() -> Result<ShareText> {
     let cfg = config::load()?;
     let group = cfg.current();
     ensure_ready(group)?;
@@ -664,6 +735,7 @@ fn review_status_view() -> Result<()> {
     sp.finish_and_clear();
 
     println!("\n{}", style("리뷰 현황").bold());
+    let mut share = ShareText::default();
     for (member, result) in group.members.iter().zip(results) {
         let prs = result?;
         println!(
@@ -671,12 +743,18 @@ fn review_status_view() -> Result<()> {
             style(member).cyan().bold(),
             style(prs.len()).yellow().bold()
         );
+        share.section(&format!("{member} — {}개", prs.len()));
         for (pr, state) in &prs {
-            let status = match state {
-                github::MemberReview::Approved => style("승인 완료").green(),
-                github::MemberReview::InProgress => style("리뷰중").color256(117),
-                github::MemberReview::NotStarted => style("진행 전").dim(),
+            let (label, status) = match state {
+                github::MemberReview::Approved => ("승인 완료", style("승인 완료").green()),
+                github::MemberReview::InProgress => ("리뷰중", style("리뷰중").color256(117)),
+                github::MemberReview::NotStarted => ("진행 전", style("진행 전").dim()),
             };
+            share.item(
+                &format!("[{}] {}", repo_name(&pr.repo), pr.title),
+                &pr.html_url,
+                label,
+            );
             println!(
                 "   • {} — {}",
                 link(
@@ -687,5 +765,5 @@ fn review_status_view() -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(share)
 }

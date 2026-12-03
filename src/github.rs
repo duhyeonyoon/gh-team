@@ -124,6 +124,35 @@ impl Client {
         Ok((total, prs))
     }
 
+    /// 레포의 열린 PR 전체를 페이지네이션하며 조회 (검색 API의 개수 제한 없음).
+    pub fn list_open_prs(&self, repo: &str) -> Result<Vec<Pr>> {
+        let url = format!("{API}/repos/{repo}/pulls");
+        let mut prs = Vec::new();
+        for page in 1.. {
+            let p = page.to_string();
+            let v = self.get(
+                &url,
+                &[("state", "open"), ("per_page", "100"), ("page", p.as_str())],
+            )?;
+            let items = v.as_array().cloned().unwrap_or_default();
+            let n = items.len();
+            for item in items {
+                prs.push(Pr {
+                    number: item["number"].as_u64().unwrap_or(0),
+                    title: item["title"].as_str().unwrap_or("(제목 없음)").to_string(),
+                    author: item["user"]["login"].as_str().unwrap_or("").to_string(),
+                    html_url: item["html_url"].as_str().unwrap_or("").to_string(),
+                    draft: item["draft"].as_bool().unwrap_or(false),
+                    repo: repo.to_string(),
+                });
+            }
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(prs)
+    }
+
     /// 특정 유저의 이 PR에 대한 리뷰 진행 상태 (시간순으로 마지막 유효 상태 기준)
     pub fn member_review(&self, pr: &Pr, user: &str) -> Result<MemberReview> {
         let reviews = self.get(
